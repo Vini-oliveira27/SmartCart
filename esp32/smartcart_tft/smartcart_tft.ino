@@ -1,5 +1,5 @@
 /*
- * SmartCart — display do total no ESP32 + TFT GC9A01 (MQTT)
+ * SmartCart — display do total no ESP32 + TFT ST7789 1.14"
  *
  * Fluxo:
  *   Site (celular) publica o total → broker HiveMQ → este ESP32 desenha no TFT
@@ -7,26 +7,31 @@
  * Bibliotecas (Arduino Library Manager):
  *   - PubSubClient (Nick O'Leary)
  *   - Adafruit GFX Library
- *   - Adafruit GC9A01A
+ *   - Adafruit ST7789 Library
+ *   - Adafruit BusIO (dependência da ST7789)
  *
  * Placa: ESP32 Dev Module
- * Display: GC9A01 redondo 1.28" (240x240) SPI
+ * Display: TFT IPS 1.14" ST7789 — 135 x 240 px (RGB, 240 linhas)
  *
- * Ligações típicas:
+ * Ligações (módulo SPI com pinos VCC/GND/SCL/SDA/RES/DC/CS/BLK):
  *   TFT VCC  -> 3.3V
  *   TFT GND  -> GND
+ *   TFT SCL  -> GPIO 18  (SCK / CLK)
+ *   TFT SDA  -> GPIO 23  (MOSI / DIN)
+ *   TFT RES  -> GPIO 17  (RST)
+ *   TFT DC   -> GPIO 16  (RS)
  *   TFT CS   -> GPIO 5
- *   TFT DC   -> GPIO 16   (às vezes chamado RS)
- *   TFT RST  -> GPIO 17
- *   TFT MOSI -> GPIO 23   (SDA / DIN)
- *   TFT SCK  -> GPIO 18   (SCL / CLK)
- *   TFT BL   -> GPIO 4    (backlight; ou 3.3V fixo)
+ *   TFT BLK  -> GPIO 4   (backlight; ou 3.3V fixo se o módulo não tiver BLK)
+ *
+ * Observação: este painel é RETANGULAR (não redondo). A UI usa 240x135
+ * em paisagem para o valor caber grande; troque TFT_ROTATION para 0 se
+ * preferir retrato 135x240.
  */
 
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <Adafruit_GFX.h>
-#include <Adafruit_GC9A01A.h>
+#include <Adafruit_ST7789.h>
 #include <SPI.h>
 #include <cstring>
 #include <math.h>
@@ -38,6 +43,9 @@ const char* CODIGO_CARRINHO = "demo"; // MESMO código do site
 
 const char* MQTT_HOST = "broker.hivemq.com";
 const uint16_t MQTT_PORT = 1883;
+
+// 0 ou 2 = retrato 135x240 | 1 ou 3 = paisagem 240x135 (recomendado)
+#define TFT_ROTATION 1
 // =================================
 
 #define TFT_CS   5
@@ -45,20 +53,21 @@ const uint16_t MQTT_PORT = 1883;
 #define TFT_RST  17
 #define TFT_BL   4
 
-#define TELA_W 240
-#define TELA_H 240
+// Dimensões nativas do painel ST7789 1.14"
+#define PAINEL_W 135
+#define PAINEL_H 240
 
-// Cores extras (nem todas vêm definidas na GC9A01A)
-#define COR_FUNDO     0x0000
+#define COR_FUNDO     0x10A3  // azul-noite (#152447-ish)
+#define COR_HEADER    0x2A57  // azul marca
 #define COR_BRANCO    0xFFFF
-#define COR_AMARELO   0xFFE0
-#define COR_CIANO     0x07FF
+#define COR_AMARELO   0xFE60  // accent scanner
+#define COR_CIANO     0x7D7C
 #define COR_VERMELHO  0xF800
-#define COR_VERDE     0xAFE5
-#define COR_CINZA     0x8410
-#define COR_CINZA_ESC 0x4208
+#define COR_LILAS     0x9CDF  // periwinkle do ícone
+#define COR_CINZA     0xAD55
+#define COR_CINZA_ESC 0x528A
 
-Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
+Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 
@@ -67,11 +76,24 @@ int   itensAtual = 0;
 bool  mqttOk = false;
 bool  wifiOk = false;
 
+int telaW = 240;
+int telaH = 135;
+
 char topicoTotal[80];
 char topicoItens[80];
 
 unsigned long ultimoWifiMs = 0;
 unsigned long ultimoMqttMs = 0;
+
+void atualizarGeometria() {
+  if (TFT_ROTATION == 0 || TFT_ROTATION == 2) {
+    telaW = PAINEL_W;
+    telaH = PAINEL_H;
+  } else {
+    telaW = PAINEL_H;
+    telaH = PAINEL_W;
+  }
+}
 
 void formatarReais(float valor, char* saida, size_t tam) {
   if (valor < 0) valor = 0;
@@ -85,38 +107,73 @@ int larguraTexto(const char* texto, uint8_t tamanho) {
   return (int)strlen(texto) * 6 * (int)tamanho;
 }
 
-void textoCentralizado(const char* texto, int y, uint8_t tamanho, uint16_t cor) {
+int alturaTexto(uint8_t tamanho) {
+  return 8 * (int)tamanho;
+}
+
+void textoEm(int x, int y, const char* texto, uint8_t tamanho, uint16_t cor) {
   tft.setTextSize(tamanho);
   tft.setTextColor(cor);
-  int x = (TELA_W - larguraTexto(texto, tamanho)) / 2;
-  if (x < 8) x = 8;
   tft.setCursor(x, y);
   tft.print(texto);
+}
+
+void textoCentralizado(const char* texto, int y, uint8_t tamanho, uint16_t cor) {
+  int x = (telaW - larguraTexto(texto, tamanho)) / 2;
+  if (x < 2) x = 2;
+  textoEm(x, y, texto, tamanho, cor);
+}
+
+uint8_t tamanhoQueCabe(const char* texto, int larguraMax, uint8_t maxSize) {
+  for (uint8_t s = maxSize; s >= 1; s--) {
+    if (larguraTexto(texto, s) <= larguraMax) return s;
+  }
+  return 1;
 }
 
 void desenharTela() {
   tft.fillScreen(COR_FUNDO);
 
-  // Anel para enquadrar no display redondo
-  tft.drawCircle(TELA_W / 2, TELA_H / 2, 118, COR_CINZA_ESC);
+  const bool paisagem = (telaW > telaH);
+  const int margem = 4;
+  const int headerH = paisagem ? 22 : 28;
 
-  textoCentralizado("SmartCart", 42, 2, COR_VERDE);
+  // Faixa superior da marca
+  tft.fillRect(0, 0, telaW, headerH, COR_HEADER);
+  tft.drawFastHLine(0, headerH, telaW, COR_LILAS);
 
+  textoEm(margem + 2, (headerH - 8) / 2, "SmartCart", 1, COR_LILAS);
+
+  const char* statusTxt;
+  uint16_t statusCor;
   if (!wifiOk) {
-    textoCentralizado("WiFi offline", 68, 1, COR_VERMELHO);
+    statusTxt = "WiFi";
+    statusCor = COR_VERMELHO;
   } else if (!mqttOk) {
-    textoCentralizado("MQTT...", 68, 1, COR_AMARELO);
+    statusTxt = "MQTT";
+    statusCor = COR_AMARELO;
   } else {
-    textoCentralizado("MQTT online", 68, 1, COR_CIANO);
+    statusTxt = "ON";
+    statusCor = COR_CIANO;
   }
+  int statusX = telaW - margem - 2 - larguraTexto(statusTxt, 1);
+  textoEm(statusX, (headerH - 8) / 2, statusTxt, 1, statusCor);
 
-  textoCentralizado("TOTAL", 92, 1, COR_BRANCO);
+  // Área do total
+  int areaTop = headerH + (paisagem ? 4 : 18);
+  int areaBottom = telaH - (paisagem ? 28 : 40);
+  int areaH = areaBottom - areaTop;
+
+  textoCentralizado("TOTAL", areaTop, 1, COR_CINZA);
 
   char texto[28];
   formatarReais(totalAtual, texto, sizeof(texto));
-  // size 3 cabe melhor no círculo 240px
-  textoCentralizado(texto, 112, 3, COR_AMARELO);
+  uint8_t tamPreco = tamanhoQueCabe(texto, telaW - 8, paisagem ? 3 : 2);
+  int yPreco = areaTop + 12 + (areaH - 12 - alturaTexto(tamPreco)) / 2;
+  if (yPreco < areaTop + 12) yPreco = areaTop + 12;
+  textoCentralizado(texto, yPreco, tamPreco, COR_AMARELO);
 
+  // Rodapé: itens + id
   char linhaItens[32];
   if (itensAtual <= 0 && totalAtual <= 0.001f) {
     snprintf(linhaItens, sizeof(linhaItens), "Aguardando...");
@@ -125,11 +182,14 @@ void desenharTela() {
   } else {
     snprintf(linhaItens, sizeof(linhaItens), "%d itens", itensAtual);
   }
-  textoCentralizado(linhaItens, 160, 2, COR_CINZA);
+
+  int yRodape = telaH - (paisagem ? 22 : 32);
+  tft.drawFastHLine(margem, yRodape - 4, telaW - margem * 2, COR_CINZA_ESC);
+  textoCentralizado(linhaItens, yRodape, 1, COR_BRANCO);
 
   char linhaCodigo[40];
-  snprintf(linhaCodigo, sizeof(linhaCodigo), "id: %s", CODIGO_CARRINHO);
-  textoCentralizado(linhaCodigo, 190, 1, COR_CINZA_ESC);
+  snprintf(linhaCodigo, sizeof(linhaCodigo), "id:%s", CODIGO_CARRINHO);
+  textoCentralizado(linhaCodigo, yRodape + (paisagem ? 10 : 14), 1, COR_CINZA_ESC);
 }
 
 void aoReceberMqtt(char* topic, byte* payload, unsigned int length) {
@@ -239,8 +299,17 @@ void setup() {
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
 
-  tft.begin();
-  tft.setRotation(0); // GC9A01 240x240
+  // ST7789 1.14": init com resolução nativa do painel
+  tft.init(PAINEL_W, PAINEL_H);
+  tft.setRotation(TFT_ROTATION);
+  atualizarGeometria();
+  tft.setSPISpeed(40000000);
+
+  Serial.print("TFT ST7789 ");
+  Serial.print(telaW);
+  Serial.print("x");
+  Serial.println(telaH);
+
   desenharTela();
 
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
